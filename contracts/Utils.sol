@@ -138,9 +138,23 @@ library Utils {
     }
 
     function slice(bytes memory input, uint256 start) internal pure returns (bytes32 result) {
+        // SECURITY: bounds-check before the inline assembly read. The assembly block
+        // loads a full 32-byte word at `input + 0x20 + start` without consulting
+        // `input.length`, so any caller passing a `start` within 31 bytes of the end of
+        // the array silently read past the array's data region and returned adjacent
+        // memory — including whatever the caller had allocated next — as if it were
+        // legitimate calldata-derived input. Because the result feeds proof
+        // verification, out-of-bounds bytes become attacker-influenceable proof
+        // material rather than a revert. Reverting is the only safe behaviour.
+        //
+        // The check is written as a subtraction on `input.length` rather than as
+        // `start + 32 <= input.length` because this file targets Solidity 0.7.6, where
+        // arithmetic does not revert on overflow: a `start` near 2**256 would otherwise
+        // wrap and pass the additive form of the check.
+        require(input.length >= 32 && start <= input.length - 32, "Utils: slice out of range");
         assembly {
             let m := mload(0x40)
-            mstore(m, mload(add(add(input, 0x20), start))) // why only 0x20?
+            mstore(m, mload(add(add(input, 0x20), start)))
             result := mload(m)
         }
     }

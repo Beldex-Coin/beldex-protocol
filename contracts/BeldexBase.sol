@@ -49,7 +49,20 @@ contract BeldexBase {
     mapping(bytes32 => Utils.G1Point[2]) acc; // main account mapping
     mapping(bytes32 => Utils.G1Point[2]) pending; // storage for pending transfers
     mapping(bytes32 => uint256) public last_roll_over;
-    bytes32[] nonce_set; // would be more natural to use a mapping, but they can't be deleted / reset!
+    // PERFORMANCE / DoS: replaces `bytes32[] nonce_set`, which was scanned linearly on
+    // every redeem and every transfer. The original comment on that array read "would be
+    // more natural to use a mapping, but they can't be deleted / reset!" — the reset is
+    // what the epoch key solves. Nonces only ever need to be unique *within* an epoch,
+    // so keying the mapping by epoch makes the previous epoch's entries unreachable
+    // without deleting anything, and lookups become O(1).
+    //
+    // The linear scan was a griefing vector: an attacker submitting many cheap
+    // same-epoch operations grew the array until the scan pushed every subsequent
+    // redeem/transfer in that epoch over the block gas limit, locking honest users out
+    // of their funds until the epoch rolled. `delete nonce_set` was also itself
+    // unbounded-cost, so the reset could become impossible to execute for the same
+    // reason.
+    mapping(uint256 => mapping(bytes32 => bool)) internal nonce_seen;
     uint256 public last_global_update = 0;
 
     mapping(bytes32 => bytes) guess;
@@ -93,14 +106,34 @@ contract BeldexBase {
 
     function setRoundBase (uint256 _round_base) public {
         require(msg.sender == beldex_agency, "Permission denied: Only admin can change round base.");
+        // SECURITY: only 0 (block height) and 1 (timestamp) are handled by `rollOver`,
+        // which reverts with "Invalid round base." on anything else. Since `rollOver` is
+        // on the path of every deposit, transfer and withdraw, accepting an out-of-range
+        // value here bricked the entire contract for all users until an admin noticed
+        // and set it back — a full denial of service reachable by a single admin typo,
+        // with user funds locked in the meantime. Validate at the setter, where the
+        // mistake is still cheap to reject.
+        require(_round_base == 0 || _round_base == 1, "[Beldex] round_base must be 0 (block) or 1 (second).");
         round_base = _round_base;
     }
 
     function setRoundLen (uint256 _round_len) public {
         require(msg.sender == beldex_agency, "Permission denied: Only admin can change round length.");
+        // HARDENING (defence in depth, not an exploitable bug): reject zero explicitly.
+        // A zero `_round_len` does not currently brick the contract, because the
+        // `block.number / _round_len` on the next line panics on division by zero and
+        // reverts the whole call before the new value is committed. That behaviour is
+        // incidental rather than intended: it depends on the order of these two
+        // statements, so reordering or refactoring this function would silently turn a
+        // typo into a permanent denial of service (every `rollOver` divides by
+        // `round_len`, and deposit, transfer and withdraw all call it). An explicit
+        // require makes the invariant part of the contract and returns a readable
+        // reason string instead of an opaque arithmetic panic.
+        require(_round_len > 0, "[Beldex] round_len must be non-zero.");
         round_len = _round_len;
         last_global_update = block.number / _round_len;
-        delete nonce_set;
+        // Nonces are now namespaced by epoch (see `nonce_seen`), so advancing
+        // `last_global_update` is itself the reset — there is no array to clear.
     }
 
     function setUnit (uint256 _unit) public {
@@ -180,7 +213,9 @@ contract BeldexBase {
         }
         if (last_global_update < e) {
             last_global_update = e;
-            delete nonce_set;
+            // Advancing the epoch is the reset: `nonce_seen` is keyed by
+            // `last_global_update`, so entries from earlier epochs are no longer
+            // consulted. This replaces an unbounded `delete nonce_set`.
         }
     }
 
@@ -218,10 +253,12 @@ contract BeldexBase {
         scratch = acc[yHash]; // simulate debit of acc---just for use in verification, won't be applied
         scratch[0] = scratch[0].pAdd(Utils.g().pMul(amount.gNeg()));
         bytes32 uHash = keccak256(abi.encode(u));
-        for (uint256 i = 0; i < nonce_set.length; i++) {
-            require(nonce_set[i] != uHash, "[Beldex redeem] Nonce already seen!");
-        }
-        nonce_set.push(uHash);
+        // O(1) replay check against the current epoch's nonce set, replacing a linear
+        // scan whose cost grew with every operation in the epoch. Semantics are
+        // unchanged: the proof at the end of this function binds `last_global_update`,
+        // so a nonce is only ever valid for the epoch it is recorded under.
+        require(!nonce_seen[last_global_update][uHash], "[Beldex redeem] Nonce already seen!");
+        nonce_seen[last_global_update][uHash] = true;
 
         guess[yHash] = encGuess;
 
