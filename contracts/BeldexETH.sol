@@ -56,10 +56,14 @@ contract BeldexETH is BeldexBase {
         }
 
         bytes32 uHash = keccak256(abi.encode(u));
-        for (uint256 i = 0; i < nonce_set.length; i++) {
-            require(nonce_set[i] != uHash, "[Beldex transfer] Nonce already seen!");
-        }
-        nonce_set.push(uHash);
+        // O(1) replay check against the current epoch's nonce set (see `nonce_seen` in
+        // BeldexBase). The previous linear scan over `nonce_set` made every transfer cost
+        // proportional to the number of operations already performed in the epoch, so an
+        // attacker could cheaply grow the array until honest transfers no longer fit in a
+        // block. The transfer proof binds `last_global_update`, so a nonce remains valid
+        // only for the epoch it is recorded under.
+        require(!nonce_seen[last_global_update][uHash], "[Beldex transfer] Nonce already seen!");
+        nonce_seen[last_global_update][uHash] = true;
 
         BeldexTransfer.Statement memory beldex_stm = beldex_transfer.wrapStatement(CLn, CRn, C, D, y, last_global_update, u);
         BeldexTransfer.Proof memory beldex_proof = beldex_transfer.unserialize(proof);
